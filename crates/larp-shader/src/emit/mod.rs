@@ -708,9 +708,11 @@ const RDNA_DISCARD_PROGRAMS: [u64; 5] = [
 /// The pixel programs whose killed lanes leave at the kill on an AMD host unless
 /// `LARP_KILLS_GO_ON` names them (`all`, a list). With every lane going on, the tinted glass
 /// of cars and their sunroofs, `c5d4ff74b695d1f2` (with mesh `3b408d7e675fddc5`), shows dark
-/// 2x2 quads that flicker, the more at a grazing angle and while the camera turns: RX 9070 XT
-/// (RDNA 4), Windows, vodka #1926. Leaving at the kill, it draws as it should there.
-const KILLS_LEAVE_BY_DEFAULT: [u64; 1] = [0xc5d4_ff74_b695_d1f2];
+/// 2x2 quads that flicker, the more at a grazing angle and while the camera turns; the glass
+/// of shop and building windows, `b37565055f2f7d3b` (with mesh `ba8d52f4ea1a1bac`, also one
+/// of [`RDNA_DISCARD_PROGRAMS`]), shows flickering horizontal lines, from any angle: RX 9070
+/// XT (RDNA 4), Windows, vodka #1926. Leaving at the kill, they draw as they should there.
+const KILLS_LEAVE_BY_DEFAULT: [u64; 2] = [0xb375_6505_5f2f_7d3b, 0xc5d4_ff74_b695_d1f2];
 
 /// [`KillsGoOn`] of a `LARP_KILLS_GO_ON` value, and the entries of a list that are no program
 /// hash and no word for every program, as written (for the log, [`kills_go_on_unread`]).
@@ -1935,7 +1937,11 @@ mod kills_go_on_tests {
         assert!(unread.is_empty());
         assert_eq!(policy, KillsGoOn::RdnaExclusions);
         for hash in super::RDNA_DISCARD_PROGRAMS {
-            assert!(kills_go_on_takes(&KillsGoOn::ByHost, true, true, hash));
+            let by_default = !super::KILLS_LEAVE_BY_DEFAULT.contains(&hash);
+            assert_eq!(
+                kills_go_on_takes(&KillsGoOn::ByHost, true, true, hash),
+                by_default
+            );
             assert!(!kills_go_on_takes(&policy, true, true, hash));
             assert!(kills_go_on_takes(&KillsGoOn::All, true, true, hash));
             assert!(kills_go_on_takes(&KillsGoOn::Named(vec![hash]), true, true, hash));
@@ -1950,29 +1956,35 @@ mod kills_go_on_tests {
         assert_eq!(kills_go_on_key_of(true, &policy, true, false), None);
     }
 
-    /// The tinted glass (vodka #1926) leaves at the kill on an AMD host unless the switch names
-    /// it: unset and `rdna-exclusions` leave it out, `all` and a list with it take it. Unset and
-    /// `all` take the same other programs but are told apart in the cache's key.
+    /// The car glass and the window glass (vodka #1926) leave at the kill on an AMD host unless
+    /// the switch names them: unset and `rdna-exclusions` leave them out, `all` and a list with
+    /// them take them. Unset and `all` take the same other programs but are told apart in the
+    /// cache's key.
     #[test]
     fn tinted_glass_leaves_at_the_kill_unless_asked_for() {
-        let glass = 0xc5d4_ff74_b695_d1f2;
-        assert!(super::KILLS_LEAVE_BY_DEFAULT.contains(&glass));
-        for value in [None, Some(""), Some("rdna-exclusions"), Some("of")] {
-            let (asked, _) = read_kills_go_on(value);
-            assert!(!kills_go_on_takes(&asked, true, true, glass), "{value:?}");
-            assert!(kills_go_on_takes(&asked, true, true, A + 1), "{value:?}");
+        let car = 0xc5d4_ff74_b695_d1f2;
+        let window = 0xb375_6505_5f2f_7d3b;
+        for glass in [car, window] {
+            assert!(super::KILLS_LEAVE_BY_DEFAULT.contains(&glass));
+            for value in [None, Some(""), Some("rdna-exclusions"), Some("of")] {
+                let (asked, _) = read_kills_go_on(value);
+                assert!(!kills_go_on_takes(&asked, true, true, glass), "{value:?}");
+                assert!(kills_go_on_takes(&asked, true, true, A + 1), "{value:?}");
+            }
+            for value in [
+                "all",
+                "1",
+                "c5d4ff74b695d1f2,b37565055f2f7d3b",
+                "0xB37565055F2F7D3B,0xC5D4FF74B695D1F2",
+            ] {
+                let (asked, _) = read_kills_go_on(Some(value));
+                assert!(kills_go_on_takes(&asked, true, true, glass), "{value:?}");
+            }
+            let (off, _) = read_kills_go_on(Some("0"));
+            assert!(!kills_go_on_takes(&off, true, true, glass));
         }
-        for value in [
-            "all",
-            "1",
-            "c5d4ff74b695d1f2",
-            "0xC5D4FF74B695D1F2,c10e7d95d8266d2a",
-        ] {
-            let (asked, _) = read_kills_go_on(Some(value));
-            assert!(kills_go_on_takes(&asked, true, true, glass), "{value:?}");
-        }
-        let (off, _) = read_kills_go_on(Some("0"));
-        assert!(!kills_go_on_takes(&off, true, true, glass));
+        let (car_only, _) = read_kills_go_on(Some("c5d4ff74b695d1f2"));
+        assert!(!kills_go_on_takes(&car_only, true, true, window));
         let unset = kills_go_on_key_of(true, &KillsGoOn::ByHost, true, true);
         let all = kills_go_on_key_of(true, &KillsGoOn::All, true, true);
         assert_ne!(unset, all);
