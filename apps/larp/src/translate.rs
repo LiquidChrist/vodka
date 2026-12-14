@@ -929,6 +929,42 @@ fn worker_threads(
     slots(wanted).clamp(1, wanted)
 }
 
+/// Local tooling (`translate-one`): `container`'s translation on this host,
+/// written to `out`. The shader cache is a fresh folder of its own, so the
+/// game's cache is never read or written.
+pub fn translate_one(container: &Path, out: &Path) -> Result<()> {
+    // A promoted translation needs hand-written binding sidecars (.cbvs, .srvs, .tsrvs,
+    // .tuavs) to be accepted as a replacement; without promotion the DXIL stands alone.
+    if std::env::var_os("LARP_PROMOTE_BINDINGS").is_none() {
+        // SAFETY: set at the start of a one-shot command, before any other thread runs.
+        unsafe { std::env::set_var("LARP_PROMOTE_BINDINGS", "0") };
+    }
+    let bytes = std::fs::read(container)?;
+    let cache = std::env::temp_dir().join(format!("vodka-translate-one-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    std::fs::create_dir_all(&cache)?;
+    larp_hle::modules::d3d12x::use_shader_cache(cache.clone());
+    shader_replace::open().map_err(anyhow::Error::msg)?;
+    // The host device, as `prepare-shaders` opens it: its wave size, vendor and limits
+    // are what the translation is made for.
+    let _device = open_host(true, larp_gpu::shader_cache::pipeline_host)?;
+    let dxil = larp_gpu::shader_cache::translate_for_host(&bytes).map_err(anyhow::Error::msg);
+    let _ = std::fs::remove_dir_all(&cache);
+    let dxil = dxil?;
+    std::fs::write(out, &dxil)?;
+    println!(
+        "translated   {} ({} B) -> {} ({} B); wave32={} amd={} promoted_bindings={}",
+        container.display(),
+        bytes.len(),
+        out.display(),
+        dxil.len(),
+        emit::host_uses_wave32(),
+        emit::host_is_amd(),
+        emit::promote_bindings_enabled()
+    );
+    Ok(())
+}
+
 mod discovery;
 mod prepare;
 pub use prepare::{PrepareMode, prepare_shaders};

@@ -340,7 +340,11 @@ impl Shader {
                 }
                 // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
+                // Local diagnostics addition: `LARP_SHADER_SAVE_ONLY=<hash>[,<hash>...]`
+                // limits the saving to the named shaders.
+                let save_wanted = std::env::var("LARP_SHADER_SAVE_ONLY")
+                    .map_or(true, |only| only.split(',').any(|h| h.trim().eq_ignore_ascii_case(&self.hash)));
+                if save_wanted && let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);

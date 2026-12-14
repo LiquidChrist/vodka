@@ -357,6 +357,13 @@ pub(crate) fn host_shader_unpromoted(container: &[u8]) -> Result<HostShader, Str
     translation(container, Variant::BaseUnpromoted, translate)
 }
 
+/// Local tooling (`translate-one`): the DXIL of `container`'s translation,
+/// made as a run makes it (the view limit probed first).
+pub fn translate_for_host(container: &[u8]) -> Result<Vec<u8>, String> {
+    crate::descriptor::host::probe_view_limit();
+    host_shader(container).map(|h| h.dxil.to_vec())
+}
+
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.

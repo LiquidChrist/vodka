@@ -158,6 +158,16 @@ enum Command {
         #[arg(long)]
         disasm: bool,
     },
+    /// Local tooling: translate one console shader container with this
+    /// host's settings (as `prepare-shaders` does) and write the DXIL, for
+    /// trying translator changes through `shader-replace` without
+    /// invalidating the game's shader cache.
+    TranslateOne {
+        /// The container (`<hash>.<stage>.cdxil`, as `LARP_SHADER_SAVE` writes it).
+        container: PathBuf,
+        /// Where to write the translated DXIL.
+        out: PathBuf,
+    },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
     Translate {
@@ -298,6 +308,7 @@ fn main() -> Result<()> {
             verbose,
             disasm,
         } => shader::run(paths, verbose || disasm, disasm),
+        Command::TranslateOne { container, out } => translate::translate_one(&container, &out),
         Command::Translate {
             paths,
             validate,
