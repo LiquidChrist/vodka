@@ -78,6 +78,16 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
 
+/// [`IDLE_US`], unless `LARP_EXP_SPARSE_IDLE_US` says otherwise (`crate::fixedtrace`).
+fn idle_us() -> u64 {
+    crate::fixedtrace::sparse_idle_us(IDLE_US)
+}
+
+/// For `crate::fixedtrace`: a chunk's piece, where it lies in a ray tracing tile heap.
+fn traced(tiles: &crate::heaps::Tiles) -> Option<String> {
+    tiles.fixed_generation().map(|g| format!("gen={g} at={:#x}", tiles.at()))
+}
+
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -308,6 +318,13 @@ impl Sparse {
         };
         BUFFERS[class as usize].fetch_add(1, Ordering::Relaxed);
         RESERVED[class as usize].fetch_add(width, Ordering::Relaxed);
+        if class != Class::Geometry {
+            crate::fixedtrace::note(|| {
+                // SAFETY: a plain query of a buffer of ours.
+                let va = unsafe { resource.GetGPUVirtualAddress() };
+                format!("reserved made id={id} class={} width={width:#x} chunk={chunk:#x} va={va:#x}", class as usize)
+            });
+        }
         Some(Arc::new(Sparse { id, resource, width, chunk, class }))
     }
 
@@ -338,6 +355,10 @@ impl Sparse {
             }
             match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
                 Some(tiles) => {
+                    if let Some(piece) = traced(&tiles) {
+                        let id = self.id;
+                        crate::fixedtrace::note(|| format!("chunk taken id={id} chunk={c} {piece}"));
+                    }
                     entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
                     to_map.insert((self.id, c));
                     HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
@@ -375,6 +396,14 @@ impl Drop for Sparse {
             let mut r = registry();
             let Some(entry) = r.buffers.get_mut(&self.id) else { return };
             let before = entry.chunks.len() as u64;
+            let id = self.id;
+            if entry.class != Class::Geometry {
+                let mapped = entry.chunks.values().filter(|k| k.mapped).count();
+                let users: u32 = entry.chunks.values().map(|k| k.users).sum();
+                crate::fixedtrace::note(|| {
+                    format!("reserved dropped id={id} chunks={before} mapped={mapped} users_left={users}")
+                });
+            }
             entry.chunks.retain(|_, k| k.mapped);
             let freed = before - entry.chunks.len() as u64;
             HELD[self.class as usize].fetch_sub(freed * self.chunk, Ordering::Relaxed);
@@ -422,11 +451,15 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
         if k.users > 0 {
             continue;
         }
+        if let Some(piece) = traced(&k.tiles) {
+            let mapped = k.mapped;
+            crate::fixedtrace::note(|| format!("chunk unused id={id} chunk={c} mapped={mapped} {piece}"));
+        }
         if k.mapped {
             k.idle_at = Some(now);
             idle.push_back((now, id, c));
             if let Some(&(front_at, _, _)) = idle.front() {
-                NEXT_IDLE_US.store(front_at.saturating_add(IDLE_US), Ordering::Release);
+                NEXT_IDLE_US.store(front_at.saturating_add(idle_us()), Ordering::Release);
             }
         } else {
             entry.chunks.remove(&c);
@@ -482,6 +515,9 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             k.mapped = true;
+            if let Some(piece) = traced(&k.tiles) {
+                crate::fixedtrace::note(|| format!("chunk map sent id={id} chunk={c} {piece}"));
+            }
             geometry |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             maps.push(Op {
@@ -494,7 +530,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at + idle_us() > now {
                 break;
             }
             idle.pop_front();
@@ -503,6 +539,9 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
+            if let Some(piece) = traced(&k.tiles) {
+                crate::fixedtrace::note(|| format!("chunk unmap sent (idle) id={id} chunk={c} {piece}"));
+            }
             idle_geometry |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
@@ -516,6 +555,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             let Some(e) = buffers.remove(&id) else { continue };
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {
+                if let Some(piece) = traced(&k.tiles) {
+                    crate::fixedtrace::note(|| format!("chunk unmap sent (buffer ended) id={id} chunk={c} {piece}"));
+                }
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
                 back.push(k.tiles);
                 MAPPED[class].fetch_sub(1, Ordering::Relaxed);
@@ -528,7 +570,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
         NEXT_IDLE_US.store(
-            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(IDLE_US)),
+            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(idle_us())),
             Ordering::Release,
         );
     }
@@ -543,6 +585,11 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
     // The buffers before their pieces: no buffer left maps a piece given back.
     if !back.is_empty() || !ended.is_empty() {
+        let fixed = back.iter().filter(|t| t.fixed_generation().is_some()).count();
+        if fixed > 0 {
+            let buffers = ended.len();
+            crate::fixedtrace::note(|| format!("retired {fixed} tile-heap pieces and {buffers} buffers behind this submission"));
+        }
         crate::host::retire((ended, back));
     }
 }

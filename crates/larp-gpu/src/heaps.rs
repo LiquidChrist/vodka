@@ -193,6 +193,8 @@ struct Heap {
     free_bytes: u64,
     /// When a DEFAULT or upload heap became completely free, cleared on reuse.
     empty_since: Option<u64>,
+    /// Its generation, as its name says it (`crate::fixedtrace`).
+    generation: u64,
 }
 
 impl Heap {
@@ -540,9 +542,18 @@ fn take_or_grow<T>(
 
 // DRED can report released heaps alongside live ones. Pool slots are reused,
 // so give each named heap a generation shared across all kinds and devices.
+#[cfg(test)]
 fn heap_name(kind: Kind, size: u64) -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let generation = NEXT.fetch_add(1, Ordering::Relaxed);
+    heap_name_of(kind, size, next_generation())
+}
+
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+    NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+fn heap_name_of(kind: Kind, size: u64, generation: u64) -> String {
     format!("placed buffer heap {kind:?} gen={generation} bytes={size}")
 }
 
@@ -590,12 +601,14 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     crate::made::at("heap of placed buffers", size);
     crate::hostmem::heap_of_pieces(kind.place(), size);
-    crate::host::name(&heap, || heap_name(kind, size));
+    let generation = next_generation();
+    crate::host::name(&heap, || heap_name_of(kind, size, generation));
     let mut free = BTreeMap::new();
     if free_bytes > 0 {
         free.insert(len, free_bytes);
     }
-    let made = Heap { heap: heap.clone(), size, free, free_bytes, empty_since: (len == 0).then(crate::host::now_ms) };
+    let made =
+        Heap { heap: heap.clone(), size, free, free_bytes, empty_since: (len == 0).then(crate::host::now_ms), generation };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     // A sweep may have run while a speculative CreateHeap was in the driver.
@@ -617,6 +630,10 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             pool.heaps.len() - 1
         }
     };
+    drop(pools);
+    if kind == Kind::CardTilesFixed {
+        crate::fixedtrace::note(|| format!("heap made gen={generation} number={number} first_piece={len:#x}"));
+    }
     Some((heap, number, 0))
 }
 
@@ -673,7 +690,15 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
         } else {
             others.next().map(|_| heap)
         };
-        retire.and_then(|i| pool.heaps[i].take())
+        let retire =
+            if kind == Kind::CardTilesFixed && crate::fixedtrace::no_fixed_spare() { Some(heap) } else { retire };
+        let taken = retire.and_then(|i| pool.heaps[i].take().map(|h| (i, h)));
+        if kind == Kind::CardTilesFixed
+            && let Some((i, h)) = &taken
+        {
+            crate::fixedtrace::note(|| format!("heap retired gen={} number={i} (emptied: number={heap})", h.generation));
+        }
+        taken.map(|(_, h)| h)
     };
     // The pool lock is gone before either deferred or immediate destruction.
     if let Some(heap) = released {
@@ -683,6 +708,9 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
 
 fn release(kind: Kind, released: Option<Heap>) {
     if let Some(h) = released {
+        if kind == Kind::CardTilesFixed {
+            crate::fixedtrace::note(|| format!("heap released to the driver gen={}", h.generation));
+        }
         crate::hostmem::heap_of_pieces_gone(kind.place(), h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
@@ -1170,6 +1198,8 @@ pub(crate) struct Tiles {
     len: u64,
     kind: Kind,
     pool: crate::hostmem::Pool,
+    /// Its heap's generation (`crate::fixedtrace`).
+    generation: u64,
 }
 
 // SAFETY: D3D12 heaps are free-threaded.
@@ -1187,10 +1217,20 @@ impl Tiles {
     pub(crate) fn at(&self) -> u64 {
         self.at
     }
+
+    /// For `crate::fixedtrace`: its heap's generation where it lies in a ray tracing tile heap.
+    pub(crate) fn fixed_generation(&self) -> Option<u64> {
+        (self.kind == Kind::CardTilesFixed).then_some(self.generation)
+    }
 }
 
 impl Drop for Tiles {
     fn drop(&mut self) {
+        if self.kind == Kind::CardTilesFixed {
+            crate::fixedtrace::note(|| {
+                format!("piece back gen={} number={} at={:#x} len={:#x}", self.generation, self.number, self.at, self.len)
+            });
+        }
         crate::hostmem::piece_back(self.pool, self.kind.place(), self.len);
         put_back(self.kind, self.number, self.at, self.len);
     }
@@ -1206,7 +1246,12 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     let kind = fixed_kind(kind, pool, len);
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
-    Some(Tiles { heap, number, at, len, kind, pool })
+    // The piece keeps its heap in the table: the number is still that heap's.
+    let generation = pools()[kind as usize].heaps.get(number).and_then(Option::as_ref).map_or(0, |h| h.generation);
+    if kind == Kind::CardTilesFixed {
+        crate::fixedtrace::note(|| format!("piece taken gen={generation} number={number} at={at:#x} len={len:#x}"));
+    }
+    Some(Tiles { heap, number, at, len, kind, pool, generation })
 }
 
 /// The kind a chunk of `len` bytes for `pool` asked of `kind` is taken from: the card's
