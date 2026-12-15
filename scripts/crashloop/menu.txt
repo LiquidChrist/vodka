@@ -1,0 +1,34 @@
+# crashloop menu timings: how the scripted pad gets from the title screen into the world,
+# and how one in-game cycle (play, then reload the save) goes.
+#
+# Lines: <seconds> <what>, where <what> is a LARP_INPUT_SCRIPT step:
+#   press <button> [<ms>] | down <button> | up <button>
+#   stick <l|r> <x> <y>   (-1..1, up positive; 0 0 hands the stick back)
+#   trigger <l|r> <v>     (0..1)
+# Buttons: A B X Y MENU VIEW UP DOWN LEFT RIGHT LEFT_SHOULDER RIGHT_SHOULDER LEFT_STICK RIGHT_STICK
+#
+# All times are seconds after the game's window opens (log: "swap chain: presenting to a
+# window"). crashloop measures that from each run for the next one; the first run assumes
+# -ReadyGuess (30) seconds after the process starts.
+# [boot]  steps from the window opening to the world. In logged sessions the menus were ready
+#         17-36 s after the window, and the world 20-24 s after choosing to load.
+# [cycle] steps relative to the cycle's start. The first cycle starts `start` s after the
+#         window, and each one lasts `period` s. -Cycles of them, then the game is closed.
+#
+# PLACEHOLDER BUTTONS: to be calibrated with the real menus.
+
+[boot]
+45 press A
+50 press A
+55 press A
+
+[cycle start=85 period=90]
+# In the world: turn the camera slowly through the crash window (10-40 s after loading).
+0 stick r 0.5 0
+20 stick r -0.5 0
+40 stick r 0 0
+# Reload the save from the pause menu.
+45 press MENU
+50 press A
+55 press A
+60 press A
