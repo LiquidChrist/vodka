@@ -15452,13 +15452,17 @@ impl<'a> Lower<'a> {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
                 // Mesh lanes are the console's by construction; pixel and
                 // vertex lanes are the host's, as their masks are.
+                let mut every_lane = false;
                 if self.mask_data == MaskData::Host {
                     // Host lanes: the mask must be one (a ballot) or all lanes.
                     let Fields::Valu(v) = &inst.fields else {
                         unreachable!()
                     };
                     let host = match v.src.first() {
-                        Some(&Operand::Const(193)) => true,
+                        Some(&Operand::Const(193)) => {
+                            every_lane = true;
+                            true
+                        }
                         Some(&Operand::Scalar { code, .. }) => {
                             inst.read(Reg::S(code)).is_some_and(|m| {
                                 self.x.st.masks.contains_key(&m) || self.x.st.highs.contains_key(&m)
@@ -15473,7 +15477,19 @@ impl<'a> Lower<'a> {
                 } else if self.s.mesh.is_none() {
                     self.cross_lane(false)?;
                 }
-                let lane = self.console_lane();
+                let mut lane = self.console_lane();
+                if every_lane && !self.x.native.wave64 {
+                    // Ported from larpcity/larp#2257 (popgirl993): the lane's own number in a
+                    // wave32 program is 0 to 31, and a host wave of 64 is two of its waves: lanes
+                    // 32 to 63 are 0 to 31 of the second. Left as the host's lane, the count below
+                    // stopped at 32 in the whole upper half of a host wave. The glass program
+                    // `b37565055f2f7d3b` adds a frame counter to it and takes the sum's low bits
+                    // as the corner of the light grid's cell it reads: on a host whose pixel
+                    // waves are 64 lanes (RADV; AMD on Windows), the upper half of each wave, 4
+                    // rows of every 8, read one corner in every pixel, and windows showed bands.
+                    // Nothing changes in a host wave of 32.
+                    lane = m31(self, lane);
+                }
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {
